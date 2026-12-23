@@ -1,0 +1,11 @@
+# Vault data: encrypted slots, audit log, lockout state. Never commit these.
+vault_data/
+slots.json
+vault.bin
+audit.log
+state.json
+config.json
+
+__pycache__/
+*.pyc
+.venv/
