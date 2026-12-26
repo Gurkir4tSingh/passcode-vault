@@ -3,6 +3,8 @@
 The mouse-pad tests drive the real tkinter window with real mouse events; they are skipped when
 tkinter or a display is missing. Headless Linux:  xvfb-run -a python3 -m unittest -v
 """
+import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -15,6 +17,8 @@ from collections import Counter
 from pathlib import Path
 from unittest import mock
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 import passcode_vault as pv
 from passcode_vault import Vault, VaultError
 
@@ -25,9 +29,9 @@ GOOD, BAD = "my-master-pass-1", "wrong-wrong-wrong"
 # ======================================================================================
 # Vault: key slots, revoke, log chain
 # ======================================================================================
-def make(tmp, **kw):
+def make(tmp, create_recovery=False, **kw):
     v = Vault(tmp, kdf=FAST, **kw)
-    v.init("me", "my-master-pass-1")
+    v.init("me", GOOD, create_recovery=create_recovery)
     return v
 
 
@@ -61,14 +65,22 @@ class VaultTests(unittest.TestCase):
             self.assertNotIn(b"TOP-SECRET-PAYLOAD", f.read_bytes())
             self.assertNotIn(b"my-master-pass-1", f.read_bytes())
 
-    def test_revoke_only_affects_target(self):
+    def test_revoke_cuts_off_target_and_everyone_else_must_reenroll(self):
+        """Revoke now rotates the master key. The target is gone; every OTHER remaining user
+        is cryptographically cut off too (see README) and must be re-enrolled; only the admin
+        who performed the revoke keeps working immediately."""
         v = make(self.tmp)
-        v.enroll("me", "my-master-pass-1", "friend", "friend-pass-999")
-        v.enroll("me", "my-master-pass-1", "wife", "wife-pass-1234")
-        self.assertTrue(v.revoke("me", "my-master-pass-1", "friend"))
-        self.assertIsNone(v.read("friend", "friend-pass-999"))
+        v.enroll("me", GOOD, "friend", "friend-pass-999")
+        v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        ok, others, new_recovery = v.revoke("me", GOOD, "friend")
+        self.assertTrue(ok)
+        self.assertEqual(others, ["wife"])
+        self.assertIsNone(new_recovery)   # no recovery slot in this vault (create_recovery=False)
+        self.assertIsNone(v.read("friend", "friend-pass-999"))   # revoked: gone for good
+        self.assertIsNone(v.read("wife", "wife-pass-1234"))      # cut off: needs re-enrolling
+        self.assertIsNotNone(v.read("me", GOOD))                  # admin: rewrapped immediately
+        self.assertTrue(v.enroll("me", GOOD, "wife", "wife-pass-1234"))
         self.assertIsNotNone(v.read("wife", "wife-pass-1234"))
-        self.assertIsNotNone(v.read("me", "my-master-pass-1"))
 
     def test_cannot_revoke_last_user_or_enroll_weak_code(self):
         v = make(self.tmp)
@@ -109,22 +121,26 @@ class VaultTests(unittest.TestCase):
         self.assertIn(("wife", "unlock", "ok"), results)
         self.assertIn(("wife", "unlock", "fail:bad_code"), results)
         self.assertIn(("ghost", "unlock", "fail:unknown_user"), results)
-        self.assertEqual(v.verify_log(), (True, None))
+        r = v.verify_log()
+        self.assertTrue(r["chain_ok"])
+        self.assertIsNone(r["bad_index"])
 
     def test_log_tampering_detected(self):
         v = make(self.tmp)
         for _ in range(3):
-            v.read("me", "my-master-pass-1")
+            v.read("me", GOOD)
         lf = Path(self.tmp) / "audit.log"
         lines = lf.read_text().splitlines()
-        # 1) edit an entry (hide who did it)
+        # 1) edit an entry (hide who did it) -- breaks that entry's own hash
         e = json.loads(lines[1]); e["user"] = "someone_else"
         edited = lines[:1] + [json.dumps(e, sort_keys=True)] + lines[2:]
         lf.write_text("\n".join(edited) + "\n")
-        self.assertEqual(v.verify_log(), (False, 1))
-        # 2) delete an entry
+        r = v.verify_log()
+        self.assertFalse(r["chain_ok"])
+        self.assertEqual(r["bad_index"], 1)
+        # 2) delete a MIDDLE entry -- breaks the next entry's prev-pointer
         lf.write_text("\n".join(lines[:1] + lines[2:]) + "\n")
-        self.assertFalse(v.verify_log()[0])
+        self.assertFalse(v.verify_log()["chain_ok"])
 
 
 # ======================================================================================
@@ -307,7 +323,7 @@ class VaultIntegrationTests(unittest.TestCase):
             self.assertIsNone(v.read("wife", type_on_pad("2468013570")[0]))
             self.assertIn(("wife", "unlock", "fail:bad_code"),
                           [(e["user"], e["event"], e["result"]) for e in v.read_log()])
-            self.assertEqual(v.verify_log(), (True, None))
+            self.assertTrue(v.verify_log()["chain_ok"])
 
 
 # ======================================================================================
@@ -343,21 +359,21 @@ class LockoutTests(unittest.TestCase):
         v.init("me", GOOD)
         return v
 
-    def fail(self, v, user="me", n=1):
+    def wrong(self, v, user="me", n=1):
         for _ in range(n):
             self.assertIsNone(v.read(user, BAD))
 
     # ----- escalating policy -----
     def test_two_mistakes_do_not_lock_third_does(self):
         v = self.vault()
-        self.fail(v, n=2)
+        self.wrong(v, n=2)
         self.assertIsNone(v.lock_status("me"))
-        self.fail(v)
+        self.wrong(v)
         self.assertAlmostEqual(v.lock_status("me"), 60, delta=1)
 
     def test_correct_code_is_refused_while_locked_and_logged(self):
         v = self.vault()
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         self.assertIsNone(v.read("me", GOOD))
         self.assertIn(("me", "unlock", "fail:locked"),
                       [(e["user"], e["event"], e["result"]) for e in v.read_log()])
@@ -365,37 +381,37 @@ class LockoutTests(unittest.TestCase):
     def test_each_further_mistake_escalates_then_permanent(self):
         v = self.vault()
         expected = [60, 300, 900, 3600]
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         self.assertAlmostEqual(v.lock_status("me"), expected[0], delta=1)
         for secs in expected[1:]:
             self.clock.advance(expected[expected.index(secs) - 1] + 1)  # wait out previous lock
             self.assertIsNone(v.lock_status("me"))
-            self.fail(v)  # ONE more mistake moves to the next step
+            self.wrong(v)  # ONE more mistake moves to the next step
             self.assertAlmostEqual(v.lock_status("me"), secs, delta=1)
         self.clock.advance(3601)
-        self.fail(v)
+        self.wrong(v)
         self.assertEqual(v.lock_status("me"), math.inf)
         self.assertIn(("me", "lockout", "permanent"),
                       [(e["user"], e["event"], e["result"]) for e in v.read_log()])
 
     def test_permanent_lock_never_expires_even_for_correct_code(self):
         v = self.vault(lock_schedule=(None,))
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         self.clock.advance(10 * 365 * 86400)  # ten years
         self.assertEqual(v.lock_status("me"), math.inf)
         self.assertIsNone(v.read("me", GOOD))
 
     def test_success_after_lock_expires_resets_counter(self):
         v = self.vault()
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         self.clock.advance(61)
         self.assertIsNotNone(v.read("me", GOOD))
-        self.fail(v, n=2)                      # counter restarted: still not locked
+        self.wrong(v, n=2)                      # counter restarted: still not locked
         self.assertIsNone(v.lock_status("me"))
 
     def test_lock_persists_across_restart(self):
         v = self.vault()
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         again = Vault(self.tmp, kdf=FAST)       # new process, same files
         self.assertIsNotNone(again.lock_status("me"))
         self.assertIsNone(again.read("me", GOOD))
@@ -403,7 +419,7 @@ class LockoutTests(unittest.TestCase):
     def test_locks_are_per_user(self):
         v = self.vault()
         v.enroll("me", GOOD, "wife", "wife-pass-1234")
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         self.assertIsNotNone(v.lock_status("me"))
         self.assertIsNone(v.lock_status("wife"))
         self.assertIsNotNone(v.read("wife", "wife-pass-1234"))
@@ -413,7 +429,7 @@ class LockoutTests(unittest.TestCase):
         v = Vault(self.tmp, kdf=FAST)
         v.init("me", GOOD, lockout="permanent")
         again = Vault(self.tmp, kdf=FAST)       # reads policy from config.json
-        self.fail(again, n=3)
+        self.wrong(again, n=3)
         self.assertEqual(again.lock_status("me"), math.inf)
 
     def test_bad_policy_names_rejected(self):
@@ -426,19 +442,19 @@ class LockoutTests(unittest.TestCase):
     def test_other_user_can_clear_permanent_lock(self):
         v = self.vault(lock_schedule=(None,))
         v.enroll("me", GOOD, "wife", "wife-pass-1234")
-        self.fail(v, user="wife", n=3)
+        self.wrong(v, user="wife", n=3)
         self.assertEqual(v.lock_status("wife"), math.inf)
         self.assertTrue(v.unlock_user("me", GOOD, "wife"))
         self.assertIsNone(v.lock_status("wife"))
         self.assertIsNotNone(v.read("wife", "wife-pass-1234"))
         self.assertIn(("me", "unlock-user", "ok:wife"),
                       [(e["user"], e["event"], e["result"]) for e in v.read_log()])
-        self.assertEqual(v.verify_log(), (True, None))
+        self.assertTrue(v.verify_log()["chain_ok"])
 
     def test_locked_user_cannot_unlock_themselves(self):
         v = self.vault(lock_schedule=(None,))
         v.enroll("me", GOOD, "wife", "wife-pass-1234")
-        self.fail(v, user="wife", n=3)
+        self.wrong(v, user="wife", n=3)
         with self.assertRaises(VaultError):
             v.unlock_user("wife", "wife-pass-1234", "wife")
         self.assertEqual(v.lock_status("wife"), math.inf)
@@ -446,7 +462,7 @@ class LockoutTests(unittest.TestCase):
     def test_unlock_user_needs_valid_admin_code(self):
         v = self.vault(lock_schedule=(None,))
         v.enroll("me", GOOD, "wife", "wife-pass-1234")
-        self.fail(v, user="wife", n=3)
+        self.wrong(v, user="wife", n=3)
         self.assertFalse(v.unlock_user("me", BAD, "wife"))
         self.assertEqual(v.lock_status("wife"), math.inf)
 
@@ -454,8 +470,8 @@ class LockoutTests(unittest.TestCase):
         v = self.vault(lock_schedule=(None,))
         v.enroll("me", GOOD, "wife", "wife-pass-1234")
         v.enroll("me", GOOD, "chief", "chief-pass-5678")
-        self.fail(v, user="wife", n=3)
-        self.fail(v, user="me", n=3)           # admin is now locked too
+        self.wrong(v, user="wife", n=3)
+        self.wrong(v, user="me", n=3)           # admin is now locked too
         self.assertFalse(v.unlock_user("me", GOOD, "wife"))
         self.assertEqual(v.lock_status("wife"), math.inf)
         self.assertTrue(v.unlock_user("chief", "chief-pass-5678", "wife"))  # a third user can
@@ -468,7 +484,7 @@ class LockoutTests(unittest.TestCase):
     def test_sole_permanently_locked_user_has_no_in_app_recovery(self):
         """Documented trade-off: with one user and a permanent lock nobody can clear it."""
         v = self.vault(lock_schedule=(None,))
-        self.fail(v, n=3)
+        self.wrong(v, n=3)
         with self.assertRaises(VaultError):
             v.unlock_user("me", GOOD, "me")
         self.assertEqual(v.lock_status("me"), math.inf)
@@ -487,14 +503,412 @@ class LockoutTests(unittest.TestCase):
         v.init("me", GOOD, lockout="permanent")
         v.set_entry_mode("me", GOOD, "mouse")
         cfg = json.loads((Path(self.tmp) / "config.json").read_text())
-        self.assertEqual(cfg, {"entry": "mouse", "lockout": "permanent"})
+        self.assertEqual(cfg, {"entry": "mouse", "lockout": "permanent", "epoch": 0})
 
     def test_state_file_from_older_version_still_loads(self):
         v = self.vault()
         (Path(self.tmp) / "state.json").write_text(json.dumps({"me": {"fails": 1, "locked_until": 0}}))
         self.assertIsNone(v.lock_status("me"))
-        self.fail(v, n=2)
+        self.wrong(v, n=2)
         self.assertIsNotNone(v.lock_status("me"))   # 1 old + 2 new = 3 -> locked
+
+
+# ======================================================================================
+# Code policy: unified digit floor, common/predictable-code blocklist
+# ======================================================================================
+class CodePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+        self.v = Vault(self.tmp, kdf=FAST)
+        self.v.init("me", GOOD, create_recovery=False)
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def enroll_with(self, code):
+        return self.v.enroll("me", GOOD, "bob", code)
+
+    def test_short_digit_code_rejected_even_though_long_enough_in_characters(self):
+        """8 characters clears MIN_CODE_LEN, but an 8-DIGIT code is still far too guessable
+        offline; the Vault API itself enforces the pad's 10-digit floor, not just the CLI."""
+        with self.assertRaises(VaultError):
+            self.enroll_with("12349876")   # 8 digits, not a run, still too short to be digits-only
+        self.assertTrue(self.enroll_with("1234598760"))  # 10 digits, not a blocklisted pattern
+
+    def test_non_digit_eight_char_code_is_fine(self):
+        self.assertTrue(self.enroll_with("xk#92!qz"))
+
+    def test_common_weak_codes_rejected(self):
+        for bad in ("password", "PASSWORD", "letmein", "12345678", "87654321",
+                    "0123456789", "1234567890"):
+            with self.assertRaises(VaultError):
+                self.enroll_with(bad)
+
+    def test_all_same_character_rejected(self):
+        with self.assertRaises(VaultError):
+            self.enroll_with("aaaaaaaa")
+        with self.assertRaises(VaultError):
+            self.enroll_with("0000000000")
+
+    def test_simple_ascending_or_descending_run_rejected(self):
+        for bad in ("abcdefgh", "hgfedcba", "23456789"):
+            with self.assertRaises(VaultError):
+                self.enroll_with(bad)
+
+    def test_scattered_digit_code_of_proper_length_accepted(self):
+        self.assertTrue(self.enroll_with("4829105736"))
+
+    def test_bypassing_the_cli_still_hits_the_same_floor(self):
+        """The old gap: validate_new_pad_code was only called from the CLI layer. Calling the
+        Vault API directly for a brand-new vault (as any non-CLI caller would) must enforce
+        the same digit-floor rule, not just enroll() on an existing one."""
+        fresh = Vault(self.tmp + "-fresh", kdf=FAST)
+        with self.assertRaises(VaultError):
+            fresh.init("someone", "12345678")  # 8 digits: too short as an all-digit code
+
+
+# ======================================================================================
+# Audit log authenticity: per-user HMAC, monotonic seq, external anchor
+# ======================================================================================
+class LogAuthenticityTests(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+        self.v = Vault(self.tmp, kdf=FAST)
+        self.v.init("me", GOOD, create_recovery=False)
+        self.v.enroll("me", GOOD, "wife", "wife-pass-1234")
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_successful_entries_carry_a_seq_and_a_mac_failed_ones_do_not(self):
+        self.v.read("wife", "wife-pass-1234")      # ok -> authenticated
+        self.v.read("wife", "nope-nope-nope")      # fail -> no secret exists to authenticate with
+        entries = self.v.read_log()
+        seqs = [e["seq"] for e in entries]
+        self.assertEqual(seqs, list(range(len(entries))))   # strictly increasing from 0
+        ok_entries = [e for e in entries if e["result"] == "ok" and e["user"] == "wife"]
+        self.assertTrue(all("mac" in e and e["mac_user"] == "wife" for e in ok_entries))
+        fail_entries = [e for e in entries if e["result"].startswith("fail:") and e["user"] == "wife"]
+        self.assertTrue(all("mac" not in e for e in fail_entries))
+
+    def test_authenticity_check_passes_with_the_right_passcode(self):
+        self.v.read("wife", "wife-pass-1234")
+        r = self.v.verify_log("wife", "wife-pass-1234")
+        self.assertTrue(r["chain_ok"])
+        self.assertEqual(r["auth_checked_for"], "wife")
+        self.assertTrue(r["auth_ok"])
+
+    def test_authenticity_check_rejects_wrong_passcode(self):
+        with self.assertRaises(VaultError):
+            self.v.verify_log("wife", "totally-wrong-code")
+
+    def test_forged_entry_fails_authenticity_even_though_hash_chain_can_be_rebuilt(self):
+        """An attacker with file access can always rebuild a self-consistent hash chain (it's
+        unkeyed). What they CANNOT do is forge a valid mac for an entry claiming to be
+        'wife's, because that needs wife's own passcode. Simulate exactly that: insert a fake
+        'wife: unlock ok' entry with a hash-chain that is internally consistent, but no real
+        mac (or a mac guessed without the passcode)."""
+        self.v.read("wife", "wife-pass-1234")
+        lf = Path(self.tmp) / "audit.log"
+        entries = [json.loads(l) for l in lf.read_text().splitlines()]
+        last = entries[-1]
+        forged = {"seq": last["seq"] + 1, "ts": last["ts"] + 1, "user": "wife",
+                 "event": "unlock", "result": "ok", "prev": last["hash"]}
+        forged["hash"] = self.v._entry_hash(forged)
+        forged["mac_user"] = "wife"
+        forged["mac"] = "00" * 32   # attacker cannot compute the real one without wife's code
+        entries.append(forged)
+        lf.write_text("\n".join(json.dumps(e, sort_keys=True) for e in entries) + "\n")
+        r = self.v.verify_log("wife", "wife-pass-1234")
+        self.assertTrue(r["chain_ok"])          # the chain itself is self-consistent
+        self.assertFalse(r["auth_ok"])          # but the forged mac doesn't check out
+        self.assertEqual(r["auth_bad_index"], len(entries) - 1)
+
+    def test_one_user_cannot_authenticate_as_another(self):
+        """The log key is derived from each user's OWN log_salt + passcode, not a shared
+        master-key secret, so knowing your own passcode never lets you produce a valid mac
+        for someone else's entries."""
+        self.v.read("wife", "wife-pass-1234")
+        wife_entry = next(e for e in self.v.read_log() if e.get("mac_user") == "wife")
+        me_log_key = self.v._log_key_for("me", GOOD)
+        forged_mac = hmac_mod_new(me_log_key, wife_entry["hash"])
+        self.assertNotEqual(forged_mac, wife_entry["mac"])
+
+    def test_authenticity_for_a_user_survives_that_users_own_key_rotation(self):
+        """Regression test for a real bug found via manual CLI testing: entries logged BEFORE
+        an admin's slot gets re-salted (by revoke/rotate-key) must still verify afterwards.
+        A log-authentication key tied to the AES-wrap KEK (whose salt legitimately changes on
+        every re-wrap) would orphan every pre-rotation entry and misreport them as forged."""
+        self.v.enroll("me", GOOD, "bystander", "bystander-pass-99")
+        before = self.v.verify_log("me", GOOD)
+        self.assertTrue(before["auth_ok"])
+        ok, others, new_recovery = self.v.rotate_key("me", GOOD)
+        self.assertTrue(ok)
+        self.assertEqual(sorted(others), ["bystander", "wife"])
+        self.assertIsNone(new_recovery)   # no recovery slot in this vault (create_recovery=False)
+        after = self.v.verify_log("me", GOOD)
+        self.assertTrue(after["chain_ok"])
+        self.assertTrue(after["auth_ok"],
+                        "entries from before rotate-key were wrongly flagged as forged")
+
+    def test_anchor_detects_truncation(self):
+        anchor = Path(self.tmp) / ".." / "anchor.json"
+        anchor = anchor.resolve()
+        v = Vault(self.tmp, kdf=FAST, anchor_file=anchor)
+        v.read("wife", "wife-pass-1234")
+        v.read("wife", "wife-pass-1234")
+        self.assertTrue(v.verify_log()["chain_ok"])
+        # truncate the tail of the log -- undetectable by the hash chain alone
+        lf = Path(self.tmp) / "audit.log"
+        lines = lf.read_text().splitlines()
+        lf.write_text("\n".join(lines[:-1]) + "\n")
+        r = v.verify_log()
+        self.assertFalse(r["chain_ok"])
+        anchor.unlink(missing_ok=True)
+
+    def test_without_an_anchor_truncation_is_not_detected(self):
+        """Honest limitation, tested on purpose: no local-only check can catch pure tail
+        truncation. This is why --anchor exists and why it must live off this disk."""
+        self.v.read("wife", "wife-pass-1234")
+        self.v.read("wife", "wife-pass-1234")
+        lf = Path(self.tmp) / "audit.log"
+        lines = lf.read_text().splitlines()
+        lf.write_text("\n".join(lines[:-1]) + "\n")
+        self.assertTrue(self.v.verify_log()["chain_ok"])  # looks fine -- that's the limitation
+
+
+def hmac_mod_new(key, msg_hash):
+    return hmac.new(key, msg_hash.encode(), hashlib.sha256).hexdigest()
+
+
+# ======================================================================================
+# Master-key rotation on revoke / rotate-key
+# ======================================================================================
+class RotationTests(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+        self.v = Vault(self.tmp, kdf=FAST)
+        self.v.init("me", GOOD, create_recovery=False)
+        self.v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        self.v.enroll("me", GOOD, "leak", "leak-pass-9999")
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_revoke_actually_changes_the_master_key(self):
+        """The whole point of fix #2: an exfiltrated (old master key, old vault.bin) pair must
+        become useless against the vault.bin that exists AFTER revoke."""
+        master_before = self.v.unlock("me", GOOD)
+        raw_before = (Path(self.tmp) / "vault.bin").read_bytes()
+        self.v.revoke("me", GOOD, "leak")
+        raw_after = (Path(self.tmp) / "vault.bin").read_bytes()
+        self.assertNotEqual(raw_before, raw_after)
+        with self.assertRaises(Exception):   # InvalidTag: old key cannot open the new ciphertext
+            AESGCM(master_before).decrypt(raw_after[:12], raw_after[12:], b"irrelevant-aad")
+
+    def test_revoke_requires_reenrollment_of_bystanders(self):
+        ok, others, new_recovery = self.v.revoke("me", GOOD, "leak")
+        self.assertTrue(ok)
+        self.assertEqual(others, ["wife"])
+        self.assertIsNone(new_recovery)
+        self.assertIsNone(self.v.read("wife", "wife-pass-1234"))
+        self.assertIsNotNone(self.v.read("me", GOOD))
+        self.assertTrue(self.v.enroll("me", GOOD, "wife", "wife-pass-1234"))
+        self.assertIsNotNone(self.v.read("wife", "wife-pass-1234"))
+
+    def test_rotate_key_without_revoking_anyone(self):
+        self.v.write("me", GOOD, b"before rotation")
+        ok, others, new_recovery = self.v.rotate_key("me", GOOD)
+        self.assertTrue(ok)
+        self.assertIsNone(new_recovery)
+        self.assertEqual(sorted(others), ["leak", "wife"])
+        self.assertEqual(self.v.read("me", GOOD), b"before rotation")  # admin: data preserved
+        self.assertIsNone(self.v.read("wife", "wife-pass-1234"))        # must re-enroll
+
+    def test_rotate_bumps_epoch_and_is_logged(self):
+        cfg_before = json.loads((Path(self.tmp) / "config.json").read_text())
+        self.v.rotate_key("me", GOOD)
+        cfg_after = json.loads((Path(self.tmp) / "config.json").read_text())
+        self.assertEqual(cfg_after["epoch"], cfg_before["epoch"] + 1)
+        results = [(e["user"], e["event"]) for e in self.v.read_log()]
+        self.assertIn(("me", "rotate-key"), results)
+        self.assertIn(("me", "rotate"), results)
+
+    def test_cannot_revoke_self(self):
+        with self.assertRaises(VaultError):
+            self.v.revoke("me", GOOD, "me")
+
+
+# ======================================================================================
+# File binding / anti-rollback: vault.bin is cryptographically bound to slots.json+config.json
+# ======================================================================================
+class FileBindingTests(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+        self.v = Vault(self.tmp, kdf=FAST)
+        self.v.init("me", GOOD, create_recovery=False)
+        self.v.write("me", GOOD, b"secret payload")
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_legitimate_operations_keep_reading_working(self):
+        """Enroll/entry-mode/set-lockout all change slots.json or config.json; each must
+        re-seal vault.bin so reading afterward still works normally."""
+        self.v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        self.assertEqual(self.v.read("me", GOOD), b"secret payload")
+        self.v.set_entry_mode("me", GOOD, "mouse")
+        self.assertEqual(self.v.read("me", GOOD), b"secret payload")
+        self.v.enroll("me", GOOD, "chief", "chief-pass-5678")
+        self.v.set_lockout("me", GOOD, "permanent")
+        self.assertEqual(self.v.read("me", GOOD), b"secret payload")
+
+    def test_external_edit_to_config_breaks_decryption_instead_of_silently_applying(self):
+        cfg_file = Path(self.tmp) / "config.json"
+        cfg = json.loads(cfg_file.read_text())
+        cfg["lockout"] = "permanent"  # pretend an attacker changed this by hand, bypassing set_lockout
+        cfg_file.write_text(json.dumps(cfg))
+        with self.assertRaises(VaultError) as ctx:
+            self.v.read("me", GOOD)
+        self.assertIn("tampered", str(ctx.exception).lower())
+
+    def test_external_edit_to_slots_breaks_decryption(self):
+        """Add an unrelated entry to slots.json -- 'me's own slot (salt/kdf/wrapped value) is
+        untouched, so the passcode still unwraps correctly and unlock succeeds; only the
+        FILE'S HASH changed. That alone must still be enough to break vault.bin's AAD."""
+        slots_file = Path(self.tmp) / "slots.json"
+        slots = json.loads(slots_file.read_text())
+        slots["mallory"] = slots["me"]
+        slots_file.write_text(json.dumps(slots))
+        with self.assertRaises(VaultError) as ctx:
+            self.v.read("me", GOOD)
+        self.assertIn("tampered", str(ctx.exception).lower())
+
+    def test_vault_tampered_event_is_logged(self):
+        cfg_file = Path(self.tmp) / "config.json"
+        cfg = json.loads(cfg_file.read_text())
+        cfg["entry"] = "mouse"
+        cfg_file.write_text(json.dumps(cfg))
+        with self.assertRaises(VaultError):
+            self.v.read("me", GOOD)
+        results = [(e["user"], e["event"], e["result"]) for e in self.v.read_log()]
+        self.assertIn(("me", "read", "fail:vault_tampered"), results)
+
+
+# ======================================================================================
+# Recovery user at init, and set-lockout's 2-user floor for 'permanent'
+# ======================================================================================
+class RecoveryAndSetLockoutTests(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_init_creates_a_recovery_user_by_default(self):
+        v = Vault(self.tmp, kdf=FAST)
+        code = v.init("me", GOOD)
+        self.assertIsNotNone(code)
+        slots = json.loads((Path(self.tmp) / "slots.json").read_text())
+        self.assertIn("recovery", slots)
+        self.assertIsNotNone(v.read("recovery", code))
+
+    def test_no_recovery_option_skips_it(self):
+        v = Vault(self.tmp, kdf=FAST)
+        code = v.init("me", GOOD, create_recovery=False)
+        self.assertIsNone(code)
+        slots = json.loads((Path(self.tmp) / "slots.json").read_text())
+        self.assertNotIn("recovery", slots)
+
+    def test_recovery_user_can_clear_a_permanent_lock(self):
+        v = Vault(self.tmp, kdf=FAST, lock_schedule=(None,))
+        code = v.init("me", GOOD)   # recovery created by default
+        for _ in range(3):
+            self.assertIsNone(v.read("me", BAD))
+        self.assertEqual(v.lock_status("me"), math.inf)
+        self.assertTrue(v.unlock_user("recovery", code, "me"))
+        self.assertIsNone(v.lock_status("me"))
+
+    def test_permanent_lockout_refused_at_init_without_recovery(self):
+        v = Vault(self.tmp, kdf=FAST)
+        with self.assertRaises(VaultError):
+            v.init("me", GOOD, lockout="permanent", create_recovery=False)
+
+    def test_set_lockout_permanent_needs_two_users(self):
+        v = Vault(self.tmp, kdf=FAST)
+        v.init("me", GOOD, create_recovery=False)
+        with self.assertRaises(VaultError):
+            v.set_lockout("me", GOOD, "permanent")
+        v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        self.assertTrue(v.set_lockout("me", GOOD, "permanent"))
+
+    def test_set_lockout_takes_effect_immediately(self):
+        v = Vault(self.tmp, kdf=FAST)
+        v.init("me", GOOD, create_recovery=True)
+        v.set_lockout("me", GOOD, "permanent")
+        for _ in range(3):
+            self.assertIsNone(v.read("me", BAD))
+        self.assertEqual(v.lock_status("me"), math.inf)
+
+    def test_recovery_is_a_reserved_username(self):
+        v = Vault(self.tmp, kdf=FAST)
+        with self.assertRaises(VaultError):
+            v.init("recovery", GOOD, create_recovery=False)
+        v.init("me", GOOD, create_recovery=False)
+        with self.assertRaises(VaultError):
+            v.enroll("me", GOOD, "recovery", "another-pass-1234")
+
+    def test_rotate_key_reissues_recovery_instead_of_orphaning_it(self):
+        """Regression test for a real bug found via manual CLI testing: 'recovery' cannot be
+        re-enrolled through enroll() (it's reserved), so treating it like an ordinary bystander
+        that 'must be re-enrolled' after a routine rotate-key would silently and permanently
+        destroy the only break-glass path. It must instead be re-wrapped with a fresh code."""
+        v = Vault(self.tmp, kdf=FAST, lock_schedule=(None,))
+        old_code = v.init("me", GOOD)   # recovery created by default
+        v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        ok, others, new_code = v.rotate_key("me", GOOD)
+        self.assertTrue(ok)
+        self.assertEqual(others, ["wife"])          # wife: ordinary bystander, must re-enroll
+        self.assertNotIn("recovery", others)         # recovery: NOT listed as a bystander
+        self.assertIsNotNone(new_code)
+        self.assertNotEqual(new_code, old_code)
+        # the OLD recovery code is dead (its slot was re-wrapped under a new salt)...
+        self.assertIsNone(v.unlock("recovery", old_code))
+        # ...but the vault still has a working recovery user, under the NEW code, and it can
+        # still do its one job: clear a permanent lock.
+        for _ in range(3):
+            self.assertIsNone(v.read("me", BAD))
+        self.assertEqual(v.lock_status("me"), math.inf)
+        self.assertTrue(v.unlock_user("recovery", new_code, "me"))
+        self.assertIsNone(v.lock_status("me"))
+
+    def test_revoke_also_reissues_recovery(self):
+        v = Vault(self.tmp, kdf=FAST)
+        old_code = v.init("me", GOOD)
+        v.enroll("me", GOOD, "leak", "leak-pass-12345")
+        ok, others, new_code = v.revoke("me", GOOD, "leak")
+        self.assertTrue(ok)
+        self.assertEqual(others, [])                 # only "leak" existed besides admin+recovery
+        self.assertIsNotNone(new_code)
+        self.assertIsNone(v.unlock("recovery", old_code))
+        self.assertIsNotNone(v.unlock("recovery", new_code))
+
+    def test_revoking_recovery_itself_does_not_reissue_it(self):
+        """An admin can deliberately revoke "recovery" as a target (e.g. to turn the feature
+        off); that must not immediately hand back a brand-new one."""
+        v = Vault(self.tmp, kdf=FAST)
+        v.init("me", GOOD)
+        v.enroll("me", GOOD, "wife", "wife-pass-1234")
+        ok, others, new_code = v.revoke("me", GOOD, "recovery")
+        self.assertTrue(ok)
+        self.assertIsNone(new_code)
+        slots = json.loads((Path(self.tmp) / "slots.json").read_text())
+        self.assertNotIn("recovery", slots)
 
 
 # ======================================================================================
